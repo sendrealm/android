@@ -8,6 +8,21 @@ https://docs.sendrealm.com
 
 Maven artifact: `com.sendrealm:sendrealm-android`
 
+## Install 0.2.0
+
+Follow the [Android 0.2.0 release instructions](https://github.com/sendrealm/android/releases/tag/android-sdk-v0.2.0)
+to verify and extract the Maven bundle. The bundle includes Gradle metadata so
+your app resolves the SDK's dependencies automatically.
+
+After adding the repository to `settings.gradle.kts`, include the SDK in your
+app's `build.gradle.kts`.
+
+```kotlin
+dependencies {
+    implementation("com.sendrealm:sendrealm-android:0.2.0")
+}
+```
+
 ## Data-only pushes
 
 Starting in 0.2.0, register for FCM without asking for notification permission.
