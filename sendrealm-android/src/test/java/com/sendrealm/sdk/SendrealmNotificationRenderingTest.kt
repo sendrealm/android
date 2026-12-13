@@ -1,5 +1,6 @@
 package com.sendrealm.sdk
 
+import android.app.Activity
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.Context
@@ -13,6 +14,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -21,6 +23,7 @@ import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadows.ShadowLog
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35])
@@ -254,6 +257,108 @@ class SendrealmNotificationRenderingTest {
         assertEquals("delivery_live_1", endProperties["activity_id"])
         assertEquals("send_1", endProperties["send_id"])
         assertEquals("end", endProperties["source_event"])
+    }
+
+    @Test
+    fun dataOnlyPushUsesOnlySilentListenersAndReceiptsInForegroundAndBackground() {
+        val events = mutableListOf<SendrealmSilentNotificationEvent>()
+        val listener = SendrealmSilentNotificationListener { events.add(it) }
+        val uiEvents = mutableListOf<String>()
+        Sendrealm.addSilentNotificationListener(context, listener)
+        Sendrealm.addForegroundNotificationListener { uiEvents.add("display") }
+        Sendrealm.addNotificationClickListener { uiEvents.add("open") }
+        Sendrealm.addNotificationActionListener { uiEvents.add("action") }
+        val channelsBefore = notificationManager.notificationChannels.map { it.id }
+        val activity = Robolectric.buildActivity(Activity::class.java).create()
+        val secret = "private-sync-value"
+        fun deliver(id: String) {
+            val raw = """
+                {
+                  "metadata":{"notification_id":"$id","data_only":true},
+                  "data":{"kind":"sync","nested":{"items":[true,null,"$secret"]}}
+                }
+            """.trimIndent()
+            service.onMessageReceived(
+                RemoteMessage.Builder("sender@sendrealm")
+                    .addData("sendrealm_v1", raw)
+                    .build()
+            )
+        }
+
+        deliver("background")
+        activity.start()
+        deliver("foreground")
+        Sendrealm.removeSilentNotificationListener(listener)
+        deliver("removed")
+        activity.stop().destroy()
+
+        assertEquals(listOf("background", "foreground"), events.map { it.notificationId })
+        assertEquals(listOf(false, true), events.map { it.isForeground })
+        events.forEach { event ->
+            assertTrue(event.payload.metadata?.dataOnly == true)
+            assertNull(event.payload.notification)
+            assertEquals("sync", event.payload.data?.get("kind"))
+            val nested = event.payload.data?.get("nested") as Map<*, *>
+            assertEquals(listOf(true, null, secret), nested["items"])
+        }
+        waitUntil { Sendrealm.testingQueuedEvents(context).size == 4 }
+        val tracked = Sendrealm.testingQueuedEvents(context)
+        assertEquals(1, tracked.count { it["eventType"] == "background_notification_received" })
+        assertEquals(
+            setOf("background", "foreground", "removed"),
+            tracked.filter { it["eventType"] == "delivery" }.map { it["notificationId"] }.toSet()
+        )
+        assertTrue(uiEvents.isEmpty())
+        assertTrue(postedNotifications().isEmpty())
+        assertEquals(channelsBefore, notificationManager.notificationChannels.map { it.id })
+        assertNull(Sendrealm.getDiagnostics(context).lastOpenPayload)
+        assertFalse(ShadowLog.getLogs().any { it.msg?.contains(secret) == true })
+    }
+
+    @Test
+    fun dataOnlyMarkerPreventsAccidentalRenderingAndInteractionTracking() {
+        val raw = """
+            {
+              "metadata":{"notification_id":"marked","data_only":true},
+              "notification":{"title":"Ignored","body":"Ignored"},
+              "live_activity":{"activity_id":"ignored","event":"start"},
+              "data":{"sync":true}
+            }
+        """.trimIndent()
+        val ids = mutableListOf<String?>()
+        Sendrealm.addSilentNotificationListener { ids.add(it.notificationId) }
+        service.testingParseSendrealmNotification(raw)
+        assertEquals(listOf("marked"), ids)
+        assertTrue(postedNotifications().isEmpty())
+        val intent = Intent()
+            .putExtra(Sendrealm.EXTRA_PAYLOAD, raw)
+            .putExtra(Sendrealm.EXTRA_NOTIFICATION_ID, "marked")
+            .putExtra(Sendrealm.EXTRA_LAUNCH_URL, "myapp://ignore")
+        assertNull(Sendrealm.handleNotificationOpen(intent))
+        Sendrealm.handleNotificationAction(context, intent)
+        Sendrealm.handleNotificationDismissed(context, intent)
+        waitUntil { Sendrealm.testingQueuedEvents(context).size >= 2 }
+        assertEquals(
+            setOf("delivery", "background_notification_received"),
+            Sendrealm.testingQueuedEvents(context).map { it["eventType"] }.toSet()
+        )
+        assertNull(Sendrealm.getDiagnostics(context).lastOpenPayload)
+    }
+
+    @Test
+    fun optedOutDeviceIgnoresInFlightDataOnlyMessage() {
+        Sendrealm.testingSetState(context, appId = null, deviceId = null, subscribed = false)
+        val ids = mutableListOf<String?>()
+        Sendrealm.addSilentNotificationListener { ids.add(it.notificationId) }
+        service.onMessageReceived(
+            RemoteMessage.Builder("sender@sendrealm")
+                .addData("sendrealm_v1", """{"metadata":{"notification_id":"blocked","data_only":true},"data":{"sync":true}}""")
+                .build()
+        )
+        assertTrue(ids.isEmpty())
+        assertTrue(Sendrealm.testingQueuedEvents(context).isEmpty())
+        assertTrue(postedNotifications().isEmpty())
+        assertNull(Sendrealm.getDiagnostics(context).lastNotificationPayload)
     }
 
     @Test

@@ -18,6 +18,7 @@ class SendrealmConfigTest {
         assertEquals("android", config.platform)
         assertEquals("production", config.environment)
         assertTrue(config.autoRequestPermission)
+        assertFalse(config.registerForDataOnlyPush)
         assertFalse(config.forceRefreshRegistrationToken)
     }
 
@@ -32,6 +33,7 @@ class SendrealmConfigTest {
             .setPlatform("react-native")
             .setEnvironment("development")
             .setAutoRequestPermission(false)
+            .setRegisterForDataOnlyPush(true)
             .setForceRefreshRegistrationToken(true)
 
         assertSame(config, returned)
@@ -41,6 +43,7 @@ class SendrealmConfigTest {
         assertEquals("react-native", config.platform)
         assertEquals("development", config.environment)
         assertFalse(config.autoRequestPermission)
+        assertTrue(config.registerForDataOnlyPush)
         assertTrue(config.forceRefreshRegistrationToken)
     }
 

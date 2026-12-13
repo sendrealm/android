@@ -19,6 +19,9 @@ class SendrealmConfig {
     var autoRequestPermission: Boolean = true
         private set
 
+    var registerForDataOnlyPush: Boolean = false
+        private set
+
     var forceRefreshRegistrationToken: Boolean = false
         private set
 
@@ -49,6 +52,14 @@ class SendrealmConfig {
 
     fun setAutoRequestPermission(autoRequestPermission: Boolean): SendrealmConfig {
         this.autoRequestPermission = autoRequestPermission
+        return this
+    }
+
+    /** Register the FCM token without prompting for notification permission.
+     * A later explicit requestPermission call can still enable visible alerts.
+     */
+    fun setRegisterForDataOnlyPush(enabled: Boolean): SendrealmConfig {
+        registerForDataOnlyPush = enabled
         return this
     }
 

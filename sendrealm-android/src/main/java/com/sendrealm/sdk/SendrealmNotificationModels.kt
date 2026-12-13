@@ -32,7 +32,9 @@ data class SendrealmMetadata(
     @SerializedName(value = "launch_url", alternate = ["launchUrl"])
     val launchUrl: String? = null,
     @SerializedName(value = "image_url", alternate = ["imageUrl"])
-    val imageUrl: String? = null
+    val imageUrl: String? = null,
+    @SerializedName(value = "data_only", alternate = ["dataOnly"])
+    val dataOnly: Boolean = false
 )
 
 data class SendrealmNotificationAction(

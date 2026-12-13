@@ -1,5 +1,11 @@
 # Sendrealm Android SDK Changelog
 
+## 0.2.0 - 2026-12-13
+
+- Register for data-only pushes without a notification prompt using `setRegisterForDataOnlyPush(true)`.
+- Receive `event.payload.data` through `addSilentNotificationListener` without posting a notification. The overload accepting a context tracks foreground state from app startup.
+- Respect opt-outs across token changes, restarts and retries. Stop logging payloads and registration tokens.
+
 ## 0.1.3 - 2026-07-15
 
 ### Changed

@@ -33,6 +33,7 @@ import java.util.TimeZone
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 import kotlin.math.max
 
@@ -50,6 +51,7 @@ object Sendrealm {
     private const val KEY_USER_EMAIL = "user_email"
     private const val KEY_LAST_TOKEN = "last_token"
     private const val KEY_SUBSCRIBED = "subscribed"
+    private const val KEY_DATA_ONLY_REGISTRATION = "data_only_registration"
     private const val KEY_PERMISSION_GRANTED = "permission_granted"
     private const val KEY_LAST_REGISTRATION_REFRESH_AT = "last_registration_refresh_at"
     private const val KEY_LAST_CHANNEL_SYNC_AT = "last_channel_sync_at"
@@ -67,7 +69,7 @@ object Sendrealm {
     private const val KEY_LAST_NOTIFICATION_PAYLOAD = "last_notification_payload"
     private const val KEY_LAST_OPEN_PAYLOAD = "last_open_payload"
     private const val KEY_RECENT_OPEN_KEYS = "recent_open_keys"
-    private const val SDK_VERSION = "0.1.3"
+    private const val SDK_VERSION = "0.2.0"
     private const val REGISTRATION_REFRESH_INTERVAL_MS = 15 * 60 * 1000L
     private const val CHANNEL_SYNC_INTERVAL_MS = 5 * 60 * 1000L
     private const val REGISTRATION_RETRY_COUNT = 3
@@ -98,6 +100,9 @@ object Sendrealm {
     private val operationResultType = object : TypeToken<SendrealmOperationResult>() {}.type
     private val sdkErrorType = object : TypeToken<SendrealmSdkError>() {}.type
     private val pendingQueueLock = Any()
+    // Keep registration and subscription writes ordered without blocking the UI.
+    private val registrationLock = Any()
+    private val subscriptionGeneration = AtomicLong()
     private val clickListeners = CopyOnWriteArraySet<SendrealmNotificationClickListener>()
     private val actionListeners = CopyOnWriteArraySet<SendrealmNotificationActionListener>()
     private val permissionObservers = CopyOnWriteArraySet<SendrealmPermissionObserver>()
@@ -141,7 +146,7 @@ object Sendrealm {
         persistConfig(context, appId, config)
         notifyPermissionChangeIfNeeded(context, force = true, trackServerEvent = false)
 
-        if (config.autoRequestPermission) {
+        if (config.autoRequestPermission && !config.registerForDataOnlyPush && !isOptedOut(context)) {
             maybeRequestNotificationPermission(context)
         }
 
@@ -182,6 +187,12 @@ object Sendrealm {
                 return@thread
             }
 
+            if (isOptedOut(appContext)) {
+                flushPendingWorkBlocking(appContext)
+                postResult(callback, null)
+                return@thread
+            }
+
             val token = if (config.forceRefreshRegistrationToken) {
                 awaitFreshFcmToken()
             } else {
@@ -203,7 +214,7 @@ object Sendrealm {
                 return@thread
             }
 
-            Log.d(TAG, "Device registered successfully with deviceId=${registerResponse.data.deviceId}")
+            Log.d(TAG, "Device registered successfully")
             saveLong(appContext, KEY_LAST_REGISTRATION_REFRESH_AT, System.currentTimeMillis())
             syncNotificationChannelsBlocking(appContext, force = true)
             flushPendingWorkBlocking(appContext)
@@ -235,8 +246,15 @@ object Sendrealm {
         foregroundListeners.remove(listener)
     }
 
+    /** Register in Application.onCreate for cold starts. Runs on the FCM callback thread. */
     fun addSilentNotificationListener(listener: SendrealmSilentNotificationListener) {
         silentListeners.add(listener)
+    }
+
+    /** Track foreground state before the first Activity starts, even if initialize runs later. */
+    fun addSilentNotificationListener(context: Context, listener: SendrealmSilentNotificationListener) {
+        registerLifecycleCallbacks(context.applicationContext)
+        addSilentNotificationListener(listener)
     }
 
     fun removeSilentNotificationListener(listener: SendrealmSilentNotificationListener) {
@@ -278,7 +296,7 @@ object Sendrealm {
         }
 
         refreshRegistration()
-        Log.d(TAG, "User logged in: $userId")
+        Log.d(TAG, "User logged in")
     }
 
     fun logout() {
@@ -674,23 +692,13 @@ object Sendrealm {
             return
         }
 
+        val generation = subscriptionGeneration.incrementAndGet()
         val handleToken: (String?) -> Unit = { token ->
             if (token.isNullOrBlank()) {
                 Log.e(TAG, "optIn() failed because token is empty")
                 postBooleanResult(callback, false)
             } else {
-                saveString(appContext, KEY_LAST_TOKEN, token)
-                thread {
-                    val success = updateSubscriptionStateBlocking(
-                        context = appContext,
-                        subscribed = true,
-                        registrationId = token
-                    )
-                    if (!success) {
-                        enqueueSubscription(appContext, true, token, "opt_in_failed")
-                    }
-                    postBooleanResult(callback, success)
-                }
+                requestSubscriptionChange(appContext, true, token, generation, callback)
             }
         }
 
@@ -722,6 +730,10 @@ object Sendrealm {
         val appContext = applicationContext
         if (appContext == null) {
             Log.w(TAG, "refreshRegistrationToken() called before init()")
+            postResult(callback, null)
+            return
+        }
+        if (isOptedOut(appContext)) {
             postResult(callback, null)
             return
         }
@@ -781,15 +793,34 @@ object Sendrealm {
             return
         }
 
-        thread {
-            val success = updateSubscriptionStateBlocking(
-                context = appContext,
-                subscribed = false,
-                registrationId = null
-            )
-            if (!success) {
-                enqueueSubscription(appContext, false, null, "opt_out_failed")
+        requestSubscriptionChange(appContext, false, null, subscriptionGeneration.incrementAndGet(), callback)
+    }
+
+    private fun requestSubscriptionChange(
+        context: Context,
+        subscribed: Boolean,
+        token: String?,
+        generation: Long,
+        callback: ((Boolean) -> Unit)?
+    ) {
+        synchronized(pendingQueueLock) {
+            if (generation != subscriptionGeneration.get()) {
+                postBooleanResult(callback, false)
+                return
             }
+            if (subscribed) {
+                saveString(context, KEY_LAST_TOKEN, token)
+            } else {
+                // Apply an opt-out locally even when the subscription endpoint is offline.
+                savePendingRegistrations(context, mutableListOf())
+                updateSubscribedState(context, false)
+            }
+            enqueueSubscription(context, subscribed, token, if (subscribed) "opt_in" else "opt_out")
+        }
+        thread {
+            flushPendingSubscriptionsBlocking(context)
+            val success = generation == subscriptionGeneration.get() &&
+                getPendingSubscriptions(context).isEmpty() && isSubscribed(context) == subscribed
             postBooleanResult(callback, success)
         }
     }
@@ -868,6 +899,7 @@ object Sendrealm {
         val launchUrl = intent.getStringExtra(EXTRA_LAUNCH_URL)
         val rawPayload = intent.getStringExtra(EXTRA_PAYLOAD)
         val payload = parsePayload(rawPayload)
+        if (payload?.metadata?.dataOnly == true) return null
 
         if (notificationId == null && launchUrl == null && rawPayload == null) {
             return null
@@ -949,6 +981,7 @@ object Sendrealm {
         val actionIdentifier = intent?.getStringExtra(EXTRA_ACTION_ID)
         val rawPayload = intent?.getStringExtra(EXTRA_PAYLOAD)
         val payload = parsePayload(rawPayload)
+        if (payload?.metadata?.dataOnly == true) return
         val launchUrl = resolvePayloadLaunchUrl(
             intent?.getStringExtra(EXTRA_LAUNCH_URL),
             payload
@@ -1059,9 +1092,11 @@ object Sendrealm {
         val clickId = intent.getStringExtra(EXTRA_CLICK_ID)
         val actionIdentifier = intent.getStringExtra(EXTRA_ACTION_ID)
         val rawPayload = intent.getStringExtra(EXTRA_PAYLOAD)
+        val payload = parsePayload(rawPayload)
+        if (payload?.metadata?.dataOnly == true) return
         val launchUrl = resolvePayloadLaunchUrl(
             intent.getStringExtra(EXTRA_LAUNCH_URL),
-            parsePayload(rawPayload)
+            payload
         )
 
         val externalLaunchIntent = buildExternalLaunchIntent(
@@ -1149,6 +1184,7 @@ object Sendrealm {
         val notificationId = intent?.getStringExtra(EXTRA_NOTIFICATION_ID)
         val rawPayload = intent?.getStringExtra(EXTRA_PAYLOAD)
         val payload = parsePayload(rawPayload)
+        if (payload?.metadata?.dataOnly == true) return
 
         notificationId?.let { trackNotificationEventAsync("dismiss", it) }
         payload?.liveActivity?.takeIf { it.activityId.isNotBlank() }?.let { liveActivity ->
@@ -1165,6 +1201,10 @@ object Sendrealm {
         saveString(context, KEY_LAST_TOKEN, token)
 
         thread {
+            if (isOptedOut(context)) {
+                flushPendingSubscriptionsBlocking(context)
+                return@thread
+            }
             val registerResponse = registerCurrentTokenWithRetryBlocking(context.applicationContext, token)
             if (registerResponse == null) {
                 enqueueRegistration(context.applicationContext, token, "fcm_refresh_failed")
@@ -1218,19 +1258,27 @@ object Sendrealm {
     ): SendrealmSilentNotificationEvent {
         applicationContext = context.applicationContext
         registerLifecycleCallbacks(context)
-        saveString(context.applicationContext, KEY_LAST_NOTIFICATION_PAYLOAD, rawPayload)
-
         val event = SendrealmSilentNotificationEvent(
             payload = payload,
             rawPayload = rawPayload,
             isForeground = isForeground
         )
 
-        payload.metadata?.notificationId?.let {
+        if (isOptedOut(context)) return event
+        saveString(context.applicationContext, KEY_LAST_NOTIFICATION_PAYLOAD, rawPayload)
+        payload.metadata?.notificationId?.takeIf { it.isNotBlank() }?.let {
             trackNotificationEventAsync("delivery", it)
         }
-        trackDeviceEventAsync("background_notification_received")
-        silentListeners.forEach { it.onSilentNotification(event) }
+        if (!event.isForeground || payload.metadata?.dataOnly != true) {
+            trackDeviceEventAsync("background_notification_received")
+        }
+        silentListeners.forEach {
+            try {
+                it.onSilentNotification(event)
+            } catch (_: Exception) {
+                Log.e(TAG, "Silent notification listener failed")
+            }
+        }
         return event
     }
 
@@ -1454,6 +1502,7 @@ object Sendrealm {
 
     private fun refreshRegistration() {
         val appContext = applicationContext ?: return
+        if (isOptedOut(appContext)) return
         val handleToken: (String?) -> Unit = { token ->
             if (token.isNullOrBlank()) {
                 Log.e(TAG, "Identity change refresh skipped because token is empty")
@@ -1495,6 +1544,7 @@ object Sendrealm {
 
     private fun refreshRegistrationIfNeeded(context: Context, force: Boolean = false) {
         val appContext = context.applicationContext
+        if (isOptedOut(appContext)) return
         val lastRefreshAt = getPrefs(appContext).getLong(KEY_LAST_REGISTRATION_REFRESH_AT, 0L)
         val now = System.currentTimeMillis()
 
@@ -1534,7 +1584,7 @@ object Sendrealm {
     private fun syncNotificationChannelsIfNeeded(context: Context, force: Boolean = false) {
         val appContext = context.applicationContext
         val platform = getStoredPlatform(appContext)
-        if (platform != "android") {
+        if (platform != "android" || shouldDeferChannels(appContext)) {
             return
         }
 
@@ -1558,7 +1608,7 @@ object Sendrealm {
         val appId = getStoredAppId(appContext)
         val platform = getStoredPlatform(appContext)
 
-        if (platform != "android") {
+        if (platform != "android" || shouldDeferChannels(appContext)) {
             return true
         }
 
@@ -1589,6 +1639,7 @@ object Sendrealm {
         }
 
         val activeChannelIds = mutableSetOf<String>()
+        if (shouldDeferChannels(appContext)) return true
         response.data.channels.forEach { remoteChannel ->
             val channelId = remoteChannel.channelId.trim()
             val channelName = remoteChannel.name.trim()
@@ -1642,10 +1693,13 @@ object Sendrealm {
     private fun registerCurrentTokenWithRetryBlocking(
         context: Context,
         token: String,
-        idempotencyKey: String? = null
+        requestKey: String = idempotencyKey("register")
     ): com.sendrealm.sdk.network.RegisterDeviceResponse? {
         repeat(REGISTRATION_RETRY_COUNT) { attemptIndex ->
-            val response = registerCurrentTokenBlocking(context, token, idempotencyKey)
+            val response = synchronized(registrationLock) {
+                if (isOptedOut(context) || token != getStoredRegistrationToken(context)) return null
+                registerCurrentTokenBlocking(context, token, requestKey)
+            }
             if (response != null) {
                 return response
             }
@@ -1666,7 +1720,7 @@ object Sendrealm {
     private fun registerCurrentTokenBlocking(
         context: Context,
         token: String,
-        idempotencyKeyOverride: String? = null
+        requestKey: String
     ): com.sendrealm.sdk.network.RegisterDeviceResponse? {
         val appId = getStoredAppId(context)
         val deviceId = getStoredDeviceId(context)
@@ -1698,12 +1752,15 @@ object Sendrealm {
             deviceModel = getDeviceModel(),
             apiUrlSource = getStoredApiUrlSource(context),
             permissionStatus = getPermissionStatus(context),
-            subscribed = isSubscribed(context),
-            idempotencyKey = idempotencyKeyOverride ?: idempotencyKey("register")
+            subscribed = true,
+            idempotencyKey = requestKey
         )
 
         if (response != null) {
-            updateSubscribedState(context, true)
+            synchronized(pendingQueueLock) {
+                if (isOptedOut(context) || token != getStoredRegistrationToken(context)) return null
+                updateSubscribedState(context, true)
+            }
             saveOperationResult(context, KEY_LAST_REGISTER_RESULT, true)
         } else {
             saveOperationResult(context, KEY_LAST_REGISTER_RESULT, false, "Failed to register device with push API")
@@ -1717,7 +1774,7 @@ object Sendrealm {
         context: Context,
         subscribed: Boolean,
         registrationId: String?,
-        idempotencyKeyOverride: String? = null
+        requestKey: String
     ): Boolean {
         val appId = getStoredAppId(context)
         val deviceId = getStoredDeviceId(context)
@@ -1727,7 +1784,7 @@ object Sendrealm {
             return false
         }
 
-        val success = createApiClient(context).updateSubscriptionBlocking(
+        return createApiClient(context).updateSubscriptionBlocking(
             appId = appId,
             deviceId = deviceId,
             platform = getStoredPlatform(context),
@@ -1741,14 +1798,8 @@ object Sendrealm {
             deviceLocale = getDeviceLocale(),
             timezone = getTimezoneId(),
             permissionStatus = getPermissionStatus(context),
-            idempotencyKey = idempotencyKeyOverride ?: idempotencyKey(if (subscribed) "opt_in" else "opt_out")
+            idempotencyKey = requestKey
         )
-
-        if (success) {
-            updateSubscribedState(context, subscribed)
-        }
-
-        return success
     }
 
     private fun createApiClient(context: Context, overrideBaseUrl: String? = null): ApiClient {
@@ -1775,6 +1826,7 @@ object Sendrealm {
             putString(KEY_APP_ID, appId)
             putString(KEY_PLATFORM, normalize(config.platform) ?: "android")
             putString(KEY_ENVIRONMENT, normalizeEnvironment(config.environment))
+            putBoolean(KEY_DATA_ONLY_REGISTRATION, config.registerForDataOnlyPush)
 
             if (normalizedBaseUrl != null) {
                 putString(KEY_BASE_URL, normalizedBaseUrl)
@@ -1972,11 +2024,13 @@ object Sendrealm {
             override fun onActivityStarted(activity: Activity) {
                 startedActivities += 1
                 isForeground = startedActivities > 0
+                if (applicationContext == null) return
                 notifyPermissionChangeIfNeeded(activity.applicationContext)
             }
 
             override fun onActivityResumed(activity: Activity) {
                 isForeground = startedActivities > 0
+                if (applicationContext == null) return
                 notifyPermissionChangeIfNeeded(activity.applicationContext)
                 refreshRegistrationIfNeeded(activity.applicationContext)
                 syncNotificationChannelsIfNeeded(activity.applicationContext)
@@ -2031,6 +2085,14 @@ object Sendrealm {
     private fun isSubscribed(context: Context): Boolean {
         return getStoredSubscribed(context) ?: false
     }
+
+    // A fresh install has no subscription decision. An explicit opt-out must
+    // survive app restarts, FCM token rotation and older pending queue entries.
+    internal fun isOptedOut(context: Context): Boolean =
+        getStoredSubscribed(context) == false || getPendingSubscriptions(context).lastOrNull()?.subscribed == false
+
+    internal fun shouldDeferChannels(context: Context): Boolean =
+        getPrefs(context).getBoolean(KEY_DATA_ONLY_REGISTRATION, false) && !hasNotificationPermission(context)
 
     private fun trackDeviceEventAsync(eventType: String) {
         trackDeviceEventAsync(eventType, null)
@@ -2157,7 +2219,7 @@ object Sendrealm {
     }
 
     private fun enqueueRegistration(context: Context, registrationId: String, reason: String) {
-        if (registrationId.isBlank()) {
+        if (registrationId.isBlank() || isOptedOut(context)) {
             return
         }
 
@@ -2180,16 +2242,14 @@ object Sendrealm {
         registrationId: String?,
         reason: String
     ) {
-        val subscriptions = getPendingSubscriptions(context)
-        subscriptions.add(
-            QueuedSubscription(
-                subscribed = subscribed,
-                registrationId = registrationId,
-                reason = reason,
-                idempotencyKey = idempotencyKey(if (subscribed) "opt_in" else "opt_out")
-            )
+        // Only the most recent explicit preference is safe to retry.
+        val subscription = QueuedSubscription(
+            subscribed = subscribed,
+            registrationId = registrationId,
+            reason = reason,
+            idempotencyKey = idempotencyKey(if (subscribed) "opt_in" else "opt_out")
         )
-        savePendingSubscriptions(context, subscriptions.takeLast(PENDING_QUEUE_LIMIT).toMutableList())
+        savePendingSubscriptions(context, mutableListOf(subscription))
     }
 
     private fun flushPendingWorkBlocking(context: Context) {
@@ -2208,6 +2268,9 @@ object Sendrealm {
         val now = System.currentTimeMillis()
         val remaining = mutableListOf<QueuedRegistration>()
         registrations.forEach { registration ->
+            if (isOptedOut(context) || registration.registrationId != getStoredRegistrationToken(context)) {
+                return@forEach
+            }
             if (registration.nextAttemptAt > now) {
                 remaining.add(registration)
                 return@forEach
@@ -2218,7 +2281,7 @@ object Sendrealm {
                 registration.registrationId,
                 registration.idempotencyKey
             )
-            if (response == null) {
+            if (response == null && !isOptedOut(context) && registration.registrationId == getStoredRegistrationToken(context)) {
                 remaining.add(
                     registration.copy(
                         retryCount = registration.retryCount + 1,
@@ -2232,36 +2295,34 @@ object Sendrealm {
     }
 
     private fun flushPendingSubscriptionsBlocking(context: Context) {
-        val subscriptions = getPendingSubscriptions(context)
-        if (subscriptions.isEmpty()) {
-            return
-        }
-
-        val now = System.currentTimeMillis()
-        val remaining = mutableListOf<QueuedSubscription>()
-        subscriptions.forEach { subscription ->
-            if (subscription.nextAttemptAt > now) {
-                remaining.add(subscription)
-                return@forEach
-            }
-
+        synchronized(registrationLock) {
+            val subscription = getPendingSubscriptions(context).lastOrNull() ?: return
+            val now = System.currentTimeMillis()
+            if (subscription.nextAttemptAt > now) return
+            val registrationId = if (subscription.subscribed) {
+                getStoredRegistrationToken(context) ?: subscription.registrationId
+            } else subscription.registrationId
             val success = updateSubscriptionStateBlocking(
                 context = context,
                 subscribed = subscription.subscribed,
-                registrationId = subscription.registrationId,
-                idempotencyKeyOverride = subscription.idempotencyKey
+                registrationId = registrationId,
+                requestKey = subscription.idempotencyKey
             )
-            if (!success) {
-                remaining.add(
-                    subscription.copy(
+            synchronized(pendingQueueLock) {
+                // An opt-out may have been requested while an opt-in was in flight.
+                if (getPendingSubscriptions(context).lastOrNull()?.idempotencyKey != subscription.idempotencyKey) return
+                if (success) {
+                    savePendingSubscriptions(context, mutableListOf())
+                    updateSubscribedState(context, subscription.subscribed)
+                } else {
+                    val retry = subscription.copy(
                         retryCount = subscription.retryCount + 1,
                         nextAttemptAt = now + retryDelayMs(subscription.retryCount + 1)
                     )
-                )
+                    savePendingSubscriptions(context, mutableListOf(retry))
+                }
             }
         }
-
-        savePendingSubscriptions(context, remaining.takeLast(PENDING_QUEUE_LIMIT).toMutableList())
     }
 
     private fun flushPendingTagsBlocking(context: Context) {

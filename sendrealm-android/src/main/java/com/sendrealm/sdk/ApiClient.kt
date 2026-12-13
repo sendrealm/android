@@ -66,9 +66,6 @@ class ApiClient(
             .post(body)
             .build()
 
-        Log.d("ApiClient", "Making request to: $endpoint")
-        Log.d("ApiClient", "Request body: $bodyJson")
-
         return execute(request, InitApiResponse::class.java)
     }
 
@@ -123,9 +120,6 @@ class ApiClient(
             .post(body)
             .build()
 
-        Log.d("ApiClient", "Making request to: $endpoint")
-        Log.d("ApiClient", "Request body: $bodyJson")
-
         return execute(request, RegisterDeviceResponse::class.java)
     }
 
@@ -166,9 +160,6 @@ class ApiClient(
             .post(body)
             .build()
 
-        Log.d("ApiClient", "Making request to: $endpoint")
-        Log.d("ApiClient", "Request body: $bodyJson")
-
         return executeWithoutResponse(request)
     }
 
@@ -192,9 +183,6 @@ class ApiClient(
             .url(endpoint)
             .post(body)
             .build()
-
-        Log.d("ApiClient", "Making request to: $endpoint")
-        Log.d("ApiClient", "Request body: $bodyJson")
 
         return executeWithoutResponse(request)
     }
@@ -240,9 +228,6 @@ class ApiClient(
             .post(body)
             .build()
 
-        Log.d("ApiClient", "Making request to: $endpoint")
-        Log.d("ApiClient", "Request body: $bodyJson")
-
         return executeWithoutResponse(request)
     }
 
@@ -262,9 +247,6 @@ class ApiClient(
             .url(endpoint)
             .post(body)
             .build()
-
-        Log.d("ApiClient", "Making request to: $endpoint")
-        Log.d("ApiClient", "Request body: $bodyJson")
 
         return execute(request, NotificationChannelsSyncResponse::class.java)
     }
@@ -298,9 +280,6 @@ class ApiClient(
             .post(body)
             .build()
 
-        Log.d("ApiClient", "Making request to: $endpoint")
-        Log.d("ApiClient", "Request body: $bodyJson")
-
         return executeWithoutResponse(request)
     }
 
@@ -333,9 +312,6 @@ class ApiClient(
             .delete(body)
             .build()
 
-        Log.d("ApiClient", "Making request to: $endpoint")
-        Log.d("ApiClient", "Request body: $bodyJson")
-
         return executeWithoutResponse(request)
     }
 
@@ -346,14 +322,10 @@ class ApiClient(
 
                 if (!response.isSuccessful) {
                     Log.e("ApiClient", "Request failed with code: ${response.code}")
-                    Log.e("ApiClient", "Response message: ${response.message}")
-                    val errorBody = response.body?.string()
-                    Log.e("ApiClient", "Error body: $errorBody")
                     return null
                 }
 
                 val raw = response.body?.string()
-                Log.d("ApiClient", "Response body: $raw")
 
                 if (raw == null) {
                     Log.e("ApiClient", "Response body is null")
@@ -378,9 +350,6 @@ class ApiClient(
 
                 if (!response.isSuccessful) {
                     Log.e("ApiClient", "Request failed with code: ${response.code}")
-                    Log.e("ApiClient", "Response message: ${response.message}")
-                    val errorBody = response.body?.string()
-                    Log.e("ApiClient", "Error body: $errorBody")
                     return false
                 }
 

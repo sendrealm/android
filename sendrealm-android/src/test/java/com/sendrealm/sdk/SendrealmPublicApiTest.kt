@@ -94,7 +94,7 @@ class SendrealmPublicApiTest {
         assertEquals("person@example.com", state.userEmail)
         assertEquals("authorized", diagnostics.permissionStatus)
         assertEquals("android", diagnostics.platform)
-        assertEquals("0.1.3", diagnostics.sdkVersion)
+        assertEquals("0.2.0", diagnostics.sdkVersion)
         assertTrue(diagnostics.registrationTokenPresent)
         assertEquals(server.url("/push").toString().trimEnd('/'), diagnostics.apiUrl)
         assertEquals(0, diagnostics.queueCounts.events)
@@ -495,6 +495,103 @@ class SendrealmPublicApiTest {
         assertEquals("options", diagnostics.apiUrlSource)
         assertEquals("User_123", Sendrealm.getState(context).externalUserId)
         assertEquals("user@example.com", Sendrealm.getState(context).userEmail)
+    }
+
+    @Test
+    fun dataOnlyInitializationRegistersWithoutPromptOrChannelSyncUntilPermissionIsGranted() {
+        val application = context as Application
+        shadowOf(application).denyPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        val activity = Robolectric.buildActivity(Activity::class.java).create().get()
+        val config = SendrealmConfig()
+            .setBaseUrl(server.url("/").toString())
+            .setRegisterForDataOnlyPush(true)
+        Sendrealm.testingSetFcmTokenProvider({ "data-token" })
+        server.enqueue(status(200, initResponse("device_123")))
+        server.enqueue(status(200, registerResponse("data-token")))
+
+        val token = awaitStringCallback { callback ->
+            Sendrealm.initialize(activity, "app_123", config, callback)
+        }
+
+        assertEquals("data-token", token)
+        assertNull(shadowOf(activity).lastRequestedPermission)
+        assertEquals("/v1/init", takeRequestBody().path)
+        val registration = takeRequestBody()
+        assertEquals("/v1/register", registration.path)
+        assertEquals("data-token", registration.body["registration_id"].asString)
+        assertTrue(registration.body["subscribed"].asBoolean)
+        assertFalse(Sendrealm.getState(context).permissionGranted)
+        assertTrue(Sendrealm.isSubscribed())
+        assertEquals(2, server.requestCount)
+
+        Sendrealm.requestPermission(activity)
+        shadowOf(Looper.getMainLooper()).idle()
+        assertEquals(
+            Manifest.permission.POST_NOTIFICATIONS,
+            shadowOf(activity).lastRequestedPermission.requestedPermissions.single()
+        )
+        shadowOf(application).grantPermissions(Manifest.permission.POST_NOTIFICATIONS)
+        server.enqueue(status(200, channelsResponse(listOf("orders"))))
+        assertTrue(awaitBooleanCallback { callback -> Sendrealm.syncNotificationChannels(callback) })
+        assertEquals("/v1/notification-channels/sync", takeRequestBody().path)
+        assertTrue(Sendrealm.getNotificationChannels(context).any { it.id == "orders" })
+    }
+
+    @Test
+    fun optOutSurvivesTokenRotationReinitializationAndStaleRegistrationRetries() {
+        Sendrealm.testingSetState(
+            context, baseUrl = server.url("/").toString(), registrationToken = "old-token", subscribed = true
+        )
+        Sendrealm.testingEnqueueRegistration(context, "old-token")
+        Sendrealm.testingEnqueueSubscription(context, true, "old-token")
+        server.enqueue(status(200))
+        assertTrue(awaitBooleanCallback { callback -> Sendrealm.optOut(callback) })
+        assertFalse(takeRequestBody().body["subscribed"].asBoolean)
+        assertFalse(Sendrealm.isSubscribed())
+        assertTrue(Sendrealm.testingQueuedRegistrations(context).isEmpty())
+        assertTrue(Sendrealm.testingQueuedSubscriptions(context).isEmpty())
+
+        Sendrealm.onNewToken(context, "rotated-token")
+        Sendrealm.testingSetFcmTokenProvider({ "rotated-token" })
+        server.enqueue(status(200, initResponse("device_123")))
+        val token = awaitStringCallback { callback ->
+            Sendrealm.initialize(context, "app_123", SendrealmConfig().setRegisterForDataOnlyPush(true), callback)
+        }
+        assertNull(token)
+        assertEquals("/v1/init", takeRequestBody().path)
+        assertNull(awaitStringCallback { callback -> Sendrealm.refreshRegistrationToken(false, callback) })
+        Sendrealm.testingFlushPendingWorkBlocking(context)
+        assertNull(server.takeRequest(200, TimeUnit.MILLISECONDS))
+        assertFalse(Sendrealm.isSubscribed())
+
+        server.enqueue(status(200))
+        assertTrue(awaitBooleanCallback { callback -> Sendrealm.optIn(callback) })
+        val optIn = takeRequestBody()
+        assertEquals("/v1/subscription", optIn.path)
+        assertTrue(optIn.body["subscribed"].asBoolean)
+        assertEquals("rotated-token", optIn.body["registration_id"].asString)
+        assertTrue(Sendrealm.isSubscribed())
+    }
+
+    @Test
+    fun offlineOptOutBlocksRegistrationsAndOnlyRetriesTheMostRecentPreference() {
+        Sendrealm.testingSetState(
+            context, baseUrl = server.url("/").toString(), registrationToken = "old-token", subscribed = true
+        )
+        server.enqueue(status(503))
+        assertFalse(awaitBooleanCallback { callback -> Sendrealm.optOut(callback) })
+        assertFalse(takeRequestBody().body["subscribed"].asBoolean)
+        assertFalse(Sendrealm.isSubscribed())
+        assertEquals(false, Sendrealm.testingQueuedSubscriptions(context).single()["subscribed"])
+        Sendrealm.testingSetFcmTokenProvider({ "new-token" })
+        assertNull(awaitStringCallback { callback -> Sendrealm.refreshRegistrationToken(false, callback) })
+        assertTrue(Sendrealm.testingQueuedRegistrations(context).isEmpty())
+
+        server.enqueue(status(200))
+        assertTrue(awaitBooleanCallback { callback -> Sendrealm.optIn(callback) })
+        assertEquals("new-token", takeRequestBody().body["registration_id"].asString)
+        assertTrue(Sendrealm.testingQueuedSubscriptions(context).isEmpty())
+        assertTrue(Sendrealm.isSubscribed())
     }
 
     @Test

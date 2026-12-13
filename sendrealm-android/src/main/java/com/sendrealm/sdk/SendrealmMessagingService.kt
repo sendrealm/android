@@ -25,12 +25,10 @@ class SendrealmMessagingService : FirebaseMessagingService() {
 
     override fun onMessageReceived(remoteMessage: RemoteMessage) {
         super.onMessageReceived(remoteMessage)
-
-        Log.d("Sendrealm", "Message received from: ${remoteMessage.from}")
+        if (Sendrealm.isOptedOut(applicationContext)) return
 
         val sendrealmData = remoteMessage.data["sendrealm_v1"]
         if (!sendrealmData.isNullOrBlank()) {
-            Log.d("Sendrealm", "Message data: ${remoteMessage.data}")
             parseSendrealmNotification(sendrealmData)
             return
         }
@@ -54,7 +52,6 @@ class SendrealmMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        Log.d("Sendrealm", "New FCM token: $token")
         Sendrealm.onNewToken(applicationContext, token)
     }
 
@@ -63,18 +60,20 @@ class SendrealmMessagingService : FirebaseMessagingService() {
             val payload = gson.fromJson(jsonData, SendrealmPayload::class.java)
             val liveActivity = payload.liveActivity
 
+            // A marked data message must never reach a renderer, even if malformed.
+            if (payload.metadata?.dataOnly == true ||
+                (payload.notification == null && liveActivity == null)
+            ) {
+                Sendrealm.onSilentNotificationReceived(applicationContext, payload, jsonData)
+                return
+            }
+
             if (liveActivity != null) {
                 showLiveActivity(liveActivity, payload, jsonData)
                 return
             }
 
-            val notification = payload.notification
-
-            if (notification == null) {
-                Sendrealm.onSilentNotificationReceived(applicationContext, payload, jsonData)
-                Log.d("Sendrealm", "Handled silent Sendrealm notification")
-                return
-            }
+            val notification = payload.notification ?: return
 
             val foregroundEvent =
                 Sendrealm.onNotificationReceived(applicationContext, payload, jsonData)
@@ -83,11 +82,6 @@ class SendrealmMessagingService : FirebaseMessagingService() {
                 Log.d("Sendrealm", "Foreground listener suppressed notification display")
                 return
             }
-
-            Log.d(
-                "Sendrealm",
-                "Parsed notification - Title: ${notification.title}, Body: ${notification.body}"
-            )
 
             val channelId = notification.android?.channelId ?: "sendrealm_channel"
             val smallIcon = notification.android?.smallIcon
@@ -107,8 +101,8 @@ class SendrealmMessagingService : FirebaseMessagingService() {
                 rawPayload = jsonData,
                 actions = payload.actions
             )
-        } catch (e: Exception) {
-            Log.e("Sendrealm", "Failed to parse sendrealm notification", e)
+        } catch (_: Exception) {
+            Log.e("Sendrealm", "Failed to handle Sendrealm notification")
         }
     }
 
@@ -138,6 +132,7 @@ class SendrealmMessagingService : FirebaseMessagingService() {
         rawPayload: String?,
         actions: List<SendrealmNotificationAction>?
     ) {
+        if (Sendrealm.shouldDeferChannels(applicationContext)) return
         createNotificationChannel(channelId, androidSettings)
 
         val notificationRequestCode =
@@ -211,6 +206,7 @@ class SendrealmMessagingService : FirebaseMessagingService() {
             return
         }
 
+        if (Sendrealm.shouldDeferChannels(applicationContext)) return
         val channelId = "sendrealm_live_activities"
         createNotificationChannel(
             channelId,

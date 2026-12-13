@@ -45,6 +45,7 @@ import com.sendrealm.sdk.SendrealmNotificationChannelConfig
 import com.sendrealm.sdk.SendrealmNotificationClickListener
 import com.sendrealm.sdk.SendrealmNotificationOpenResult
 import com.sendrealm.sdk.SendrealmPermissionObserver
+import com.sendrealm.sdk.SendrealmSilentNotificationListener
 import com.sendrealm.sdk.Sendrealm
 import com.sendrealm.sdk.SendrealmSubscriptionObserver
 import com.sendrealm.ui.theme.SendrealmTheme
@@ -157,6 +158,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val silentListener = SendrealmSilentNotificationListener { event ->
+        runOnMain {
+            appendNotificationEvent(
+                type = "Data only",
+                notificationId = event.notificationId,
+                title = null,
+                body = null,
+                launchUrl = null,
+                actionIdentifier = null,
+                payloadData = formatPayloadData(event.payload.data),
+                rawPayload = null
+            )
+        }
+    }
+
     private val foregroundListener = SendrealmForegroundNotificationListener { event ->
         if (suppressForegroundDisplay) {
             event.preventDefault()
@@ -198,6 +214,7 @@ class MainActivity : ComponentActivity() {
         Sendrealm.addNotificationClickListener(clickListener)
         Sendrealm.addNotificationActionListener(actionListener)
         Sendrealm.addForegroundNotificationListener(foregroundListener)
+        Sendrealm.addSilentNotificationListener(applicationContext, silentListener)
 
         refreshSdkState()
         appendNotificationEvent(
@@ -307,6 +324,7 @@ class MainActivity : ComponentActivity() {
         Sendrealm.removeNotificationClickListener(clickListener)
         Sendrealm.removeNotificationActionListener(actionListener)
         Sendrealm.removeForegroundNotificationListener(foregroundListener)
+        Sendrealm.removeSilentNotificationListener(silentListener)
         super.onDestroy()
     }
 
@@ -322,7 +340,7 @@ class MainActivity : ComponentActivity() {
         val config = SendrealmConfig()
             .setBaseUrl(normalizedBaseUrl.ifEmpty { null })
             .setPlatform("android")
-            .setAutoRequestPermission(false)
+            .setRegisterForDataOnlyPush(true)
             .setExternalUserId(externalUserIdInput.trim().ifEmpty { null })
             .setUserEmail(userEmailInput.trim().ifEmpty { null })
 
