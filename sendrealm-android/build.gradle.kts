@@ -1,4 +1,5 @@
 plugins {
+    jacoco
     alias(libs.plugins.android.library)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.maven.publish)
@@ -100,4 +101,21 @@ mavenPublishing {
             developerConnection.set("scm:git:ssh://git@github.com/sendrealm/android.git")
         }
     }
+}
+
+tasks.withType<Test>().configureEach {
+    extensions.configure<org.gradle.testing.jacoco.plugins.JacocoTaskExtension> {
+        // Robolectric loads the SDK through its sandbox class loader without a code source.
+        isIncludeNoLocationClasses = true
+        includes = listOf("com.sendrealm.sdk.*")
+        excludes = listOf("jdk.internal.*")
+    }
+}
+jacoco { toolVersion = "0.8.12" }
+tasks.register<JacocoReport>("measureSdk") {
+    dependsOn("testDebugUnitTest")
+    executionData(file("build/outputs/unit_test_code_coverage/debugUnitTest/testDebugUnitTest.exec"))
+    sourceDirectories.setFrom(files("src/main/java"))
+    classDirectories.setFrom(fileTree("build/tmp/kotlin-classes/debug") { include("com/sendrealm/sdk/**/*.class") })
+    reports { xml.required.set(true); html.required.set(false) }
 }

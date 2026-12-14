@@ -1,0 +1,43 @@
+name: Android SDK tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Run JVM and Robolectric tests with JaCoCo
+        run: ./gradlew :sendrealm-android:measureSdk
+      - name: Report passing tests and line coverage
+        working-directory: sendrealm-android/build
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+          from xml.etree import ElementTree as ET
+          suites = [ET.parse(p).getroot() for p in Path('test-results/testDebugUnitTest').glob('TEST-*.xml')]
+          total = sum(int(s.attrib['tests']) for s in suites)
+          skipped = sum(int(s.attrib['skipped']) for s in suites)
+          assert total > skipped
+          report = ET.parse('reports/jacoco/measureSdk/measureSdk.xml')
+          lines = report.find("./counter[@type='LINE']")
+          covered = int(lines.attrib['covered'])
+          executable = covered + int(lines.attrib['missed'])
+          print(f"{total - skipped}/{total} tests passed. JaCoCo covered {covered}/{executable} lines ({covered/executable:.2%}).")
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-results
+          path: |
+            sendrealm-android/build/reports/jacoco/measureSdk/
+            sendrealm-android/build/test-results/testDebugUnitTest/

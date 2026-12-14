@@ -176,6 +176,189 @@ class SendrealmQueueTest {
         assertEquals(256_000L, Sendrealm.testingRetryDelayMs(20))
     }
 
+    @Test
+    fun firstFailedEventAndRetryShareAnIdempotencyKey() {
+        server.enqueue(status(503))
+        assertTrue(awaitBooleanCallback { Sendrealm.trackEvent("paid", callback = it) })
+        val key = takeRequestBody().body["idempotency_key"].asString
+        server.enqueue(status(200))
+        Sendrealm.testingFlushPendingWorkBlocking(context)
+        assertEquals(key, takeRequestBody().body["idempotency_key"].asString)
+    }
+
+    @Test
+    fun failedNotificationDeliveryRetainsOriginalKeyAndAttribution() {
+        server.enqueue(status(503))
+        val payload = SendrealmPayload(metadata = SendrealmMetadata(notificationId = "n"))
+        server.enqueue(status(503))
+        Sendrealm.onNotificationReceived(context, payload, "{}")
+        val attempts = List(2) { takeRequestBody().body }
+        waitUntil { Sendrealm.testingQueuedEvents(context).size == 2 }
+        val delivery = attempts.single { it["event_type"].asString == "delivery" }
+        val queued = Sendrealm.testingQueuedEvents(context).single { it["eventType"] == "delivery" }
+        assertEquals("n", queued["notificationId"])
+        assertEquals(delivery["idempotency_key"].asString, queued["idempotencyKey"])
+    }
+
+    @Test
+    fun failedBackgroundEventUsesTheSameKeyWhenQueued() {
+        server.enqueue(status(503))
+        Sendrealm.onSilentNotificationReceived(context, SendrealmPayload(), "{}")
+        val request = takeRequestBody().body
+        waitUntil { Sendrealm.testingQueuedEvents(context).isNotEmpty() }
+        assertEquals("background_notification_received", request["event_type"].asString)
+        assertEquals(request["idempotency_key"].asString, Sendrealm.testingQueuedEvents(context).single()["idempotencyKey"])
+    }
+
+    @Test
+    fun twoIdenticalOfflineEventsRemainDistinct() {
+        repeat(2) {
+            server.enqueue(status(500))
+            assertTrue(awaitBooleanCallback { Sendrealm.trackEvent("open", callback = it) })
+        }
+        assertEquals(2, Sendrealm.testingQueuedEvents(context).map { it["idempotencyKey"] }.toSet().size)
+    }
+
+    @Test
+    fun partialFlushRemovesOnlySuccessfulEvents() {
+        listOf("first", "second").forEach { name ->
+            server.enqueue(status(500))
+            assertTrue(awaitBooleanCallback { Sendrealm.trackEvent(name, callback = it) })
+        }
+        server.enqueue(status(503))
+        server.enqueue(status(200))
+        Sendrealm.testingFlushPendingWorkBlocking(context)
+        assertEquals("first", Sendrealm.testingQueuedEvents(context).single()["eventType"])
+    }
+
+    @Test
+    fun missingDeviceDefersEventUntilInitialization() {
+        Sendrealm.testingSetState(context, deviceId = null, baseUrl = server.url("/").toString())
+        assertTrue(awaitBooleanCallback { Sendrealm.trackEvent("queued", callback = it) })
+        assertEquals(0, server.requestCount)
+        Sendrealm.testingSetState(context, deviceId = "new", baseUrl = server.url("/").toString())
+        server.enqueue(status(202))
+        Sendrealm.testingFlushPendingWorkBlocking(context)
+        assertEquals("new", takeRequestBody().body["device_id"].asString)
+        assertTrue(Sendrealm.testingQueuedEvents(context).isEmpty())
+    }
+
+    @Test
+    fun failedEventWithNestedPropertiesPreservesTheOriginalPayload() {
+        server.enqueue(status(500))
+        val properties = mapOf("order" to mapOf("paid" to false, "items" to listOf("item")))
+        assertTrue(awaitBooleanCallback { Sendrealm.trackEvent("order", properties, it) })
+        val initial = takeRequestBody().body
+        server.enqueue(status(200))
+        Sendrealm.testingFlushPendingWorkBlocking(context)
+        assertEquals(initial["properties"], takeRequestBody().body["properties"])
+    }
+
+    @Test
+    fun tagRetriesMergeEditsWithLatestValueWinning() {
+        server.enqueue(status(500))
+        assertTrue(awaitBooleanCallback { Sendrealm.addTags(mapOf("plan" to "old", "paid" to false), it) })
+        server.enqueue(status(500))
+        assertTrue(awaitBooleanCallback { Sendrealm.addTag("plan", "new", it) })
+        assertEquals(mapOf("plan" to "new", "paid" to false), Sendrealm.testingQueuedTags(context))
+    }
+
+    @Test
+    fun removingOfflineTagSupersedesItsQueuedValue() {
+        server.enqueue(status(500))
+        assertTrue(awaitBooleanCallback { Sendrealm.addTag("region", "south", it) })
+        server.enqueue(status(500))
+        assertTrue(awaitBooleanCallback { Sendrealm.removeTag("region", it) })
+        assertEquals(mapOf("region" to null), Sendrealm.testingQueuedTags(context))
+    }
+
+    @Test
+    fun tagNormalizationTrimsStringsAndPreservesZeroAndFalse() {
+        server.enqueue(status(200))
+        val tags = mapOf("city" to "  Rio ", "flag" to false, "count" to 0, "empty" to "  ")
+        assertTrue(awaitBooleanCallback { Sendrealm.addTags(tags, it) })
+        val sent = takeRequestBody().body["tags"].asJsonObject
+        assertEquals("Rio", sent["city"].asString)
+        assertFalse(sent["flag"].asBoolean)
+        assertEquals(0, sent["count"].asInt)
+        assertTrue(sent["empty"].isJsonNull)
+    }
+
+    @Test
+    fun queuedTagsWaitForDeviceBeforeFlushing() {
+        server.enqueue(status(503))
+        assertTrue(awaitBooleanCallback { Sendrealm.addTag("tier", "paid", it) })
+        Sendrealm.testingSetState(context, deviceId = null)
+        Sendrealm.testingFlushPendingWorkBlocking(context)
+        assertEquals(mapOf("tier" to "paid"), Sendrealm.testingQueuedTags(context))
+    }
+
+    @Test
+    fun optInRetryUsesRotatedToken() {
+        Sendrealm.testingEnqueueSubscription(context, true, "old")
+        server.enqueue(status(200))
+        Sendrealm.testingFlushPendingWorkBlocking(context)
+        assertEquals("fcm-token", takeRequestBody().body["registration_id"].asString)
+    }
+
+    @Test
+    fun optOutRetryTargetsOriginalTokenAfterRotation() {
+        Sendrealm.testingEnqueueSubscription(context, false, "old")
+        server.enqueue(status(200))
+        Sendrealm.testingFlushPendingWorkBlocking(context)
+        assertEquals("old", takeRequestBody().body["registration_id"].asString)
+        assertTrue(Sendrealm.isOptedOut(context))
+    }
+
+    @Test
+    fun optInRetryFallsBackToQueuedTokenWhenCacheIsMissing() {
+        Sendrealm.testingSetState(context, baseUrl = server.url("/").toString(), registrationToken = null)
+        Sendrealm.testingEnqueueSubscription(context, true, "queued")
+        server.enqueue(status(200))
+        Sendrealm.testingFlushPendingWorkBlocking(context)
+        assertEquals("queued", takeRequestBody().body["registration_id"].asString)
+    }
+
+    @Test
+    fun retryWithoutStateChangeDoesNotNotifySubscriptionObserversTwice() {
+        val events = mutableListOf<Boolean>()
+        Sendrealm.addSubscriptionObserver { events.add(it) }
+        Sendrealm.testingEnqueueSubscription(context, true)
+        server.enqueue(status(200))
+        Sendrealm.testingFlushPendingWorkBlocking(context)
+        assertEquals(listOf(true), events)
+        assertTrue(Sendrealm.testingQueuedSubscriptions(context).isEmpty())
+    }
+
+    @Test
+    fun failedLiveActivityRegistrationDoesNotQueueAnFcmRegistration() {
+        server.enqueue(status(503))
+        assertFalse(awaitBooleanCallback { Sendrealm.registerLiveActivityToken("t", callback = it) })
+        assertEquals("android_registration", takeRequestBody().body["token_type"].asString)
+        assertTrue(Sendrealm.testingQueuedRegistrations(context).isEmpty())
+    }
+
+    @Test
+    fun liveActivityDeletionKeepsCustomAttributesAndActivityId() {
+        server.enqueue(status(200))
+        assertTrue(awaitBooleanCallback {
+            Sendrealm.deleteLiveActivityToken("t", "a", activityType = "Trip", attributesType = "Details", callback = it)
+        })
+        val request = takeRequestBody()
+        assertEquals("/v1/live-activities/tokens", request.path)
+        assertEquals("a", request.body["activity_id"].asString)
+        assertEquals("Trip", request.body["activity_type"].asString)
+        assertEquals("Details", request.body["attributes_type"].asString)
+    }
+
+    @Test
+    fun rejectedLiveActivityDeletionLeavesPushSubscriptionUnchanged() {
+        server.enqueue(status(403))
+        assertFalse(awaitBooleanCallback { Sendrealm.deleteLiveActivityToken("t", callback = it) })
+        assertTrue(Sendrealm.isSubscribed())
+        assertEquals("fcm-token", Sendrealm.getState().registrationToken)
+    }
+
     private fun status(code: Int): MockResponse =
         MockResponse()
             .setResponseCode(code)

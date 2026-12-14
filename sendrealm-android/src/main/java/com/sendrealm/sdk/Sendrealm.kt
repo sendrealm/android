@@ -878,10 +878,7 @@ object Sendrealm {
         }
 
         thread {
-            val success = trackDeviceEventBlocking(appContext, eventType, properties = properties)
-            if (!success) {
-                enqueueEvent(appContext, eventType, properties = properties)
-            }
+            val success = sendOrQueueEvent(appContext, eventType, properties = properties)
 
             postBooleanResult(callback, success || eventType.isNotBlank())
         }
@@ -2102,10 +2099,7 @@ object Sendrealm {
         val appContext = applicationContext ?: return
 
         thread {
-            val success = trackDeviceEventBlocking(appContext, eventType, properties = properties)
-            if (!success) {
-                enqueueEvent(appContext, eventType, properties = properties)
-            }
+            sendOrQueueEvent(appContext, eventType, properties = properties)
         }
     }
 
@@ -2114,7 +2108,7 @@ object Sendrealm {
         eventType: String,
         notificationId: String? = null,
         properties: Map<String, Any?>? = null,
-        idempotencyKeyOverride: String? = null
+        requestKey: String
     ): Boolean {
         val appId = getStoredAppId(context)
         val deviceId = getStoredDeviceId(context)
@@ -2135,7 +2129,7 @@ object Sendrealm {
             osVersion = getOsVersion(),
             deviceLocale = getDeviceLocale(),
             timezone = getTimezoneId(),
-            idempotencyKey = idempotencyKeyOverride ?: idempotencyKey(eventType)
+            idempotencyKey = requestKey
         )
     }
 
@@ -2147,16 +2141,23 @@ object Sendrealm {
         val appContext = applicationContext ?: return
 
         thread {
-            val success = trackDeviceEventBlocking(
-                appContext,
-                eventType,
-                notificationId,
-                properties
-            )
-            if (!success) {
-                enqueueEvent(appContext, eventType, notificationId, properties)
-            }
+            sendOrQueueEvent(appContext, eventType, notificationId, properties)
         }
+    }
+
+    private fun sendOrQueueEvent(
+        context: Context,
+        eventType: String,
+        notificationId: String? = null,
+        properties: Map<String, Any?>?
+    ): Boolean {
+        // A lost response may follow a successful write. Reuse this key on every replay.
+        val key = idempotencyKey(eventType)
+        val success = trackDeviceEventBlocking(context, eventType, notificationId, properties, key)
+        if (!success) {
+            enqueueEvent(context, eventType, notificationId, properties, key)
+        }
+        return success
     }
 
     private fun isDuplicateOpen(
@@ -2185,8 +2186,9 @@ object Sendrealm {
     private fun enqueueEvent(
         context: Context,
         eventType: String,
-        notificationId: String? = null,
-        properties: Map<String, Any?>? = null
+        notificationId: String?,
+        properties: Map<String, Any?>?,
+        requestKey: String
     ) {
         if (eventType.isBlank()) {
             return
@@ -2199,7 +2201,7 @@ object Sendrealm {
                     eventType = eventType,
                     notificationId = notificationId,
                     properties = properties,
-                    idempotencyKey = idempotencyKey(eventType),
+                    idempotencyKey = requestKey,
                     queuedAt = System.currentTimeMillis()
                 )
             )
@@ -2363,7 +2365,7 @@ object Sendrealm {
                 eventType = event.eventType,
                 notificationId = event.notificationId,
                 properties = event.properties,
-                idempotencyKeyOverride = eventIdempotencyKey
+                requestKey = eventIdempotencyKey
             )
 
             if (!success) {
