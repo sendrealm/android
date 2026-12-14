@@ -10,18 +10,29 @@ Maven artifact: `com.sendrealm:sendrealm-android`
 
 ## Install 0.2.0
 
-Follow the [Android 0.2.0 release instructions](https://github.com/sendrealm/android/releases/tag/android-sdk-v0.2.0)
-to verify and extract the Maven bundle. The bundle includes Gradle metadata so
-your app resolves the SDK's dependencies automatically.
+Gradle resolves the SDK from Maven Central and Firebase dependencies from
+Google's Maven repository. Check that `settings.gradle.kts` includes both.
 
-After adding the repository to `settings.gradle.kts`, include the SDK in your
-app's `build.gradle.kts`.
+```kotlin
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+```
+
+Add the dependency to your app's `build.gradle.kts`.
 
 ```kotlin
 dependencies {
     implementation("com.sendrealm:sendrealm-android:0.2.0")
 }
 ```
+
+If you previously used the local Maven bundle, remove its `exclusiveContent`
+block to use Maven Central. For local installation, follow the
+[0.2.0 Maven bundle instructions](https://github.com/sendrealm/android/releases/tag/android-sdk-v0.2.0).
 
 ## Data-only pushes
 
